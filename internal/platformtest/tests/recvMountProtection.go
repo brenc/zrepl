@@ -1,8 +1,11 @@
 package tests
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path"
 	"runtime"
 
@@ -209,4 +212,103 @@ func ReplicationMountProtectionTruncatedHeaderKeepsPlaceholder(ctx *platformtest
 	require.Len(ctx, r.Attempts[0].Filesystems, 1)
 	require.Nil(ctx, r.Attempts[0].Filesystems[0].Error())
 	requirePlaceholder(false)
+}
+
+// recursiveStreamSender stands in for a hostile sender: it answers a send
+// request with a `zfs send -R -p` replication stream of snap, which zrepl
+// itself never produces. Each child in such a stream carries its own
+// properties, which the top-level dataset's overrides would not reach.
+type recursiveStreamSender struct {
+	*endpoint.Sender
+	snap string
+}
+
+var _ logic.Sender = (*recursiveStreamSender)(nil)
+
+func (s *recursiveStreamSender) Send(ctx context.Context, r *pdu.SendReq) (*pdu.SendRes, io.ReadCloser, error) {
+	res, stream, err := s.Sender.Send(ctx, r)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := stream.Close(); err != nil {
+		return nil, nil, err
+	}
+	cmd := exec.CommandContext(ctx, "zfs", "send", "-R", "-p", s.snap)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+	return res, &cmdReadCloser{ReadCloser: stdout, cmd: cmd}, nil
+}
+
+type cmdReadCloser struct {
+	io.ReadCloser
+	cmd *exec.Cmd
+}
+
+func (c *cmdReadCloser) Close() error {
+	closeErr := c.ReadCloser.Close()
+	if err := c.cmd.Wait(); err != nil {
+		return err
+	}
+	return closeErr
+}
+
+// A replication stream (`zfs send -R`) must not reach the receiver's pool:
+// its children would bring their own mountpoint and volmode. zrepl always
+// receives into a named snapshot, which `zfs recv` refuses for such a
+// stream, so the receive fails before creating anything.
+func ReplicationMountProtectionRecursiveStream(ctx *platformtest.Context) {
+	target, err := os.MkdirTemp("", "zreplplatformtest.mountprotection.")
+	require.NoError(ctx, err)
+	defer os.RemoveAll(target)
+	childTarget, err := os.MkdirTemp("", "zreplplatformtest.mountprotection.child.")
+	require.NoError(ctx, err)
+	defer os.RemoveAll(childTarget)
+
+	platformtest.Run(ctx, platformtest.PanicErr, ctx.RootDataset, fmt.Sprintf(`
+		CREATEROOT
+		+  "sender"
+		R  zfs create -o canmount=on -o mountpoint=%s -o org.openzfs.systemd:wanted-by=multi-user.target "${ROOTDS}/sender/a"
+		R  zfs create -o canmount=on -o mountpoint=%s "${ROOTDS}/sender/a/child"
+		R  zfs create -s -V 16M -o volmode=dev "${ROOTDS}/sender/a/vol"
+		R  zfs unmount "${ROOTDS}/sender/a/child"
+		R  zfs unmount "${ROOTDS}/sender/a"
+		R  zfs snapshot -r "${ROOTDS}/sender/a@1"
+		+  "receiver"
+		R  zfs create -p "${ROOTDS}/receiver/${ROOTDS}/sender"
+	`, target, childTarget))
+
+	sfs := ctx.RootDataset + "/sender/a"
+	rfsRoot := ctx.RootDataset + "/receiver"
+	rep := replicationInvocation{
+		sjid:      endpoint.MustMakeJobID("sender-job"),
+		rjid:      endpoint.MustMakeJobID("receiver-job"),
+		sfs:       sfs,
+		rfsRoot:   rfsRoot,
+		guarantee: pdu.ReplicationConfigProtectionWithKind(pdu.ReplicationGuaranteeKind_GuaranteeNothing),
+		interceptSender: func(e *endpoint.Sender) logic.Sender {
+			return &recursiveStreamSender{Sender: e, snap: sfs + "@1"}
+		},
+	}
+	r := rep.Do(ctx)
+	ctx.Logf("\n%s", pretty.Sprint(r))
+	require.Len(ctx, r.Attempts, 1)
+	require.Len(ctx, r.Attempts[0].Filesystems, 1)
+	stepErr := r.Attempts[0].Filesystems[0].StepError
+	require.NotNil(ctx, stepErr)
+	require.Contains(ctx, stepErr.Err, "multi-snapshot stream")
+
+	rfs := path.Join(rfsRoot, sfs)
+	st, err := zfs.ZFSGetFilesystemPlaceholderState(ctx, mustDatasetPath(rfs))
+	require.NoError(ctx, err)
+	require.False(ctx, st.FSExists, "%s must not be created", rfs)
+	for _, dir := range []string{target, childTarget} {
+		entries, err := os.ReadDir(dir)
+		require.NoError(ctx, err)
+		require.Empty(ctx, entries, "nothing may be mounted at %s", dir)
+	}
 }
